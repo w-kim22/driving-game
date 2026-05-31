@@ -1,0 +1,419 @@
+
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { background: transparent; }
+#gameContainer { position: relative; width: 100%; max-width: 700px; margin: 0 auto; }
+canvas { display: block; width: 100%; border-radius: var(--border-radius-lg); border: 0.5px solid var(--color-border-tertiary); cursor: none; }
+#overlay {
+  position: absolute; inset: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: rgba(0,0,0,0.45);
+  border-radius: var(--border-radius-lg);
+  gap: 16px;
+}
+#overlay h2 { color: #fff; font-size: 28px; font-weight: 500; }
+#overlay p { color: rgba(255,255,255,0.75); font-size: 14px; }
+#resetBtn {
+  padding: 10px 28px; background: #1D9E75; border: none; border-radius: var(--border-radius-md);
+  color: #fff; font-size: 16px; font-weight: 500; cursor: pointer;
+  transition: background 0.15s;
+}
+#resetBtn:hover { background: #0F6E56; }
+#scoreDisplay {
+  position: absolute; top: 10px; right: 12px;
+  color: #fff; font-size: 18px; font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.5);
+  pointer-events: none;
+}
+#controls {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  text-align: center;
+}
+</style>
+
+<div id="gameContainer">
+  <canvas id="gameCanvas" width="700" height="500"></canvas>
+  <div id="overlay">
+    <h2>Road Dodge</h2>
+    <p>Avoid trucks and oil spills!</p>
+    <button id="resetBtn">Start Game</button>
+  </div>
+  <div id="scoreDisplay"></div>
+</div>
+<p id="controls">Arrow keys or WASD to move</p>
+
+<script>
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+const overlay = document.getElementById('overlay');
+const resetBtn = document.getElementById('resetBtn');
+const scoreDisplay = document.getElementById('scoreDisplay');
+
+const W = 700, H = 500;
+canvas.width = W; canvas.height = H;
+
+const ROAD_Y = H/2, ROAD_H = 400;
+const ROAD_TOP = ROAD_Y - ROAD_H/2;
+const LANE_H = ROAD_H / 3;
+const PLAY_TOP = ROAD_TOP + 10;
+const PLAY_BOTTOM = ROAD_TOP + ROAD_H - 10;
+
+const COLORS = {
+  road: '#555',
+  sky: '#87CEEB',
+  grass1: '#5a9e2f',
+  grass2: '#4a8e1f',
+  marker: '#FFD700',
+  carBody: '#E24B4A',
+  carRoof: '#A32D2D',
+  carWindow: '#B5D4F4',
+  carWheel: '#2C2C2A',
+  truckBody: '#378ADD',
+  truckCab: '#185FA5',
+  truckWindow: '#B5D4F4',
+  truckWheel: '#2C2C2A',
+  oil: '#1a1a1a',
+  oilShine: '#333',
+  heart: '#E24B4A',
+  emptyHeart: '#888',
+  particle: '#1a1a1a',
+  score: '#fff',
+};
+
+let state = 'game_over';
+let score = 0;
+let lastTime = 0;
+
+// Input
+const keys = {};
+document.addEventListener('keydown', e => { keys[e.key] = true; e.preventDefault && ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key) && e.preventDefault(); });
+document.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// Particles
+class Particle {
+  constructor(x, y) {
+    this.x = x; this.y = y;
+    this.vx = (Math.random() - 0.5) * 60;
+    this.vy = (Math.random() - 0.5) * 60;
+    this.life = 0; this.maxLife = 0.8;
+    this.r = 2;
+  }
+  update(dt) { this.x += this.vx*dt; this.y += this.vy*dt; this.life += dt; }
+  get alive() { return this.life < this.maxLife; }
+  draw() {
+    const a = 1 - this.life/this.maxLife;
+    ctx.globalAlpha = a;
+    ctx.fillStyle = COLORS.particle;
+    ctx.beginPath(); ctx.arc(this.x, this.y, this.r, 0, Math.PI*2); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+// Car
+const car = {
+  x: 60, y: H/2,
+  w: 60, h: 32,
+  vx: 0, vy: 0,
+  maxSpeed: 7, maxAcc: 20,
+  maxSpeedBase: 7, maxAccBase: 20,
+  maxSpeedOil: 7, maxAccOil: 5,
+  health: 3, maxHealth: 3,
+  invincible: true, invTimer: 3, invCooldown: 3,
+  blinkTimer: 0, blinkCooldown: 0.22, visible: true,
+  oiled: false, oiledTimer: 0, oiledCooldown: 4,
+  particles: [],
+  reset() {
+    this.x = 60; this.y = H/2;
+    this.vx = 0; this.vy = 0;
+    this.health = this.maxHealth;
+    this.invincible = true; this.invTimer = this.invCooldown;
+    this.blinkTimer = this.blinkCooldown; this.visible = true;
+    this.oiled = false; this.oiledTimer = this.oiledCooldown;
+    this.maxSpeed = this.maxSpeedBase; this.maxAcc = this.maxAccBase;
+    this.particles = [];
+  },
+  get left() { return this.x - this.w/2; },
+  get right() { return this.x + this.w/2; },
+  get top() { return this.y - this.h/2; },
+  get bottom() { return this.y + this.h/2; },
+  collides(r) {
+    const shrink = 6;
+    return this.right-shrink > r.x-r.w/2+shrink &&
+           this.left+shrink < r.x+r.w/2-shrink &&
+           this.bottom-4 > r.y-r.h/2+4 &&
+           this.top+4 < r.y+r.h/2-4;
+  },
+  update(dt) {
+    let dx = 0, dy = 0;
+    if (keys['ArrowLeft']||keys['a']||keys['A']) dx -= 1;
+    if (keys['ArrowRight']||keys['d']||keys['D']) dx += 1;
+    if (keys['ArrowUp']||keys['w']||keys['W']) dy -= 1;
+    if (keys['ArrowDown']||keys['s']||keys['S']) dy += 1;
+    if (dx !== 0 && dy !== 0) { dx *= 0.707; dy *= 0.707; }
+
+    const desiredVx = dx * this.maxSpeed;
+    const desiredVy = dy * this.maxSpeed;
+    const maxChange = this.maxAcc * dt;
+    const dvx = desiredVx - this.vx;
+    const dvy = desiredVy - this.vy;
+    const dv = Math.sqrt(dvx*dvx + dvy*dvy);
+    if (dv <= maxChange) { this.vx = desiredVx; this.vy = desiredVy; }
+    else { this.vx += dvx/dv*maxChange; this.vy += dvy/dv*maxChange; }
+
+    this.x += this.vx;
+    this.y += this.vy;
+    if (this.x - this.w/2 < 10) { this.x = this.w/2+10; this.vx = 0; }
+    if (this.x + this.w/2 > W - 10) { this.x = W - this.w/2 - 10; this.vx = 0; }
+    if (this.y - this.h/2 < PLAY_TOP) { this.y = PLAY_TOP + this.h/2; this.vy = 0; }
+    if (this.y + this.h/2 > PLAY_BOTTOM) { this.y = PLAY_BOTTOM - this.h/2; this.vy = 0; }
+
+    if (this.invincible) {
+      this.invTimer -= dt;
+      this.blinkTimer -= dt;
+      if (this.blinkTimer <= 0) { this.visible = !this.visible; this.blinkTimer = this.blinkCooldown; }
+      if (this.invTimer <= 0) { this.invincible = false; this.invTimer = this.invCooldown; this.visible = true; }
+    }
+    if (this.oiled) {
+      this.maxAcc = this.maxAccOil; this.maxSpeed = this.maxSpeedOil;
+      this.oiledTimer -= dt;
+      for (let i=0; i<3; i++) this.particles.push(new Particle(this.left + Math.random()*this.w, this.bottom));
+      if (this.oiledTimer <= 0) {
+        this.oiled = false; this.oiledTimer = this.oiledCooldown;
+        this.maxAcc = this.maxAccBase; this.maxSpeed = this.maxSpeedBase;
+      }
+    }
+    this.particles = this.particles.filter(p => { p.update(dt); return p.alive; });
+  },
+  draw() {
+    this.particles.forEach(p => p.draw());
+    if (!this.visible) return;
+    const x = this.x, y = this.y, w = this.w, h = this.h;
+    const alpha = this.oiled ? 0.85 : 1;
+    ctx.globalAlpha = alpha;
+    // Body
+    ctx.fillStyle = COLORS.carBody;
+    ctx.beginPath(); ctx.roundRect(x-w/2, y-h/2, w, h, 6); ctx.fill();
+    // Roof
+    ctx.fillStyle = COLORS.carRoof;
+    ctx.beginPath(); ctx.roundRect(x-w/2+10, y-h/2, w-22, h*0.55, 4); ctx.fill();
+    // Windshield
+    ctx.fillStyle = COLORS.carWindow;
+    ctx.beginPath(); ctx.roundRect(x-w/2+14, y-h/2+3, 14, h*0.45, 2); ctx.fill();
+    // Rear window
+    ctx.fillStyle = COLORS.carWindow;
+    ctx.beginPath(); ctx.roundRect(x+w/2-26, y-h/2+3, 12, h*0.45, 2); ctx.fill();
+    // Wheels
+    ctx.fillStyle = COLORS.carWheel;
+    [x-w/2+8, x+w/2-14].forEach(wx => {
+      ctx.beginPath(); ctx.ellipse(wx, y-h/2+2, 7, 5, 0, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.ellipse(wx, y+h/2-2, 7, 5, 0, 0, Math.PI*2); ctx.fill();
+    });
+    // Oil overlay
+    if (this.oiled) {
+      ctx.globalAlpha = 0.5;
+      const grad = ctx.createLinearGradient(x, y-h/2, x, y+h/2);
+      grad.addColorStop(0, 'rgba(0,0,0,0)');
+      grad.addColorStop(1, 'rgba(0,0,0,0.7)');
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.roundRect(x-w/2, y-h/2, w, h, 6); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+};
+
+// Trucks
+function makeTruck(offsetX) {
+  return {
+    x: W + offsetX + Math.random()*100+50,
+    y: ROAD_TOP + LANE_H*0.5 + Math.floor(Math.random()*3)*LANE_H,
+    w: 90, h: 38,
+    speed: 20,
+    reset(offsetX=0) {
+      this.x = W + offsetX + Math.random()*100+50;
+      this.y = ROAD_TOP + LANE_H*0.5 + Math.floor(Math.random()*3)*LANE_H;
+    },
+    update(dt) { this.x -= this.speed; },
+    draw() {
+      const x=this.x, y=this.y, w=this.w, h=this.h;
+      ctx.fillStyle = COLORS.truckBody;
+      ctx.beginPath(); ctx.roundRect(x-w/2, y-h/2, w*0.68, h, 4); ctx.fill();
+      ctx.fillStyle = COLORS.truckCab;
+      ctx.beginPath(); ctx.roundRect(x-w/2+w*0.68, y-h/2, w*0.32, h, 4); ctx.fill();
+      ctx.fillStyle = COLORS.truckWindow;
+      ctx.beginPath(); ctx.roundRect(x-w/2+w*0.7+2, y-h/2+4, w*0.22, h*0.45, 2); ctx.fill();
+      ctx.fillStyle = COLORS.truckWheel;
+      [x-w/2+10, x-w/2+34, x+w/2-14].forEach(wx => {
+        ctx.beginPath(); ctx.ellipse(wx, y-h/2+2, 8, 5, 0, 0, Math.PI*2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(wx, y+h/2-2, 8, 5, 0, 0, Math.PI*2); ctx.fill();
+      });
+    }
+  };
+}
+
+const trucks = [makeTruck(0), makeTruck(400)];
+
+// Oil spills
+function makeOilSpill(offsetX) {
+  const laneY = [ROAD_TOP+LANE_H*0.5, ROAD_TOP+LANE_H*1.5];
+  return {
+    x: W + offsetX + Math.random()*100+50,
+    y: laneY[Math.floor(Math.random()*2)],
+    w: 64, h: 30,
+    speed: 15,
+    reset(offsetX=0) {
+      this.x = W + offsetX + Math.random()*100+50;
+      this.y = laneY[Math.floor(Math.random()*2)];
+    },
+    update(dt) { this.x -= this.speed; },
+    draw() {
+      const x=this.x, y=this.y, w=this.w, h=this.h;
+      ctx.fillStyle = COLORS.oil;
+      ctx.beginPath(); ctx.ellipse(x, y, w/2, h/2, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = COLORS.oilShine;
+      ctx.globalAlpha = 0.4;
+      ctx.beginPath(); ctx.ellipse(x-w/8, y-h/6, w/5, h/4, -0.3, 0, Math.PI*2); ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  };
+}
+
+const oils = [makeOilSpill(0), makeOilSpill(500)];
+
+// Road markers
+const markers = [];
+const markerW = 50, markerH = 10, markerGap = 150;
+for (let i=0; markerW + i*markerGap <= W+markerW; i++) {
+  markers.push({ x: markerW + i*markerGap, y1: ROAD_TOP+LANE_H, y2: ROAD_TOP+LANE_H*2 });
+}
+let markerOffset = 0;
+const ROAD_SPEED = 15;
+
+function drawRoad() {
+  // Sky
+  ctx.fillStyle = '#87CEEB';
+  ctx.fillRect(0, 0, W, ROAD_TOP);
+  ctx.fillRect(0, ROAD_TOP+ROAD_H, W, H-(ROAD_TOP+ROAD_H));
+  // Grass
+  ctx.fillStyle = COLORS.grass1;
+  ctx.fillRect(0, 0, W, ROAD_TOP);
+  ctx.fillRect(0, ROAD_TOP+ROAD_H, W, H);
+  // Road
+  ctx.fillStyle = COLORS.road;
+  ctx.fillRect(0, ROAD_TOP, W, ROAD_H);
+  // Road edge lines
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.setLineDash([]);
+  ctx.beginPath(); ctx.moveTo(0, ROAD_TOP); ctx.lineTo(W, ROAD_TOP); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, ROAD_TOP+ROAD_H); ctx.lineTo(W, ROAD_TOP+ROAD_H); ctx.stroke();
+  // Lane markers
+  ctx.fillStyle = COLORS.marker;
+  markers.forEach(m => {
+    let mx = (m.x - markerOffset % (markerGap));
+    if (mx > W + markerW) mx -= W + markerW;
+    ctx.fillRect(mx - markerW/2, m.y1 - markerH/2, markerW, markerH);
+    ctx.fillRect(mx - markerW/2, m.y2 - markerH/2, markerW, markerH);
+  });
+}
+
+function drawHearts() {
+  const hw = 20, hh = 18, gap = 4, topY = 12;
+  for (let i=0; i<car.maxHealth; i++) {
+    const hx = 14 + i*(hw+gap);
+    ctx.fillStyle = i < car.health ? COLORS.heart : COLORS.emptyHeart;
+    const cx = hx + hw/2, cy = topY + hh/2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy+hh*0.3);
+    ctx.bezierCurveTo(cx-hw*0.6, cy, cx-hw*0.6, cy-hh*0.5, cx, cy-hh*0.2);
+    ctx.bezierCurveTo(cx+hw*0.6, cy-hh*0.5, cx+hw*0.6, cy, cx, cy+hh*0.3);
+    ctx.fill();
+  }
+}
+
+function drawScore() {
+  ctx.fillStyle = COLORS.score;
+  ctx.font = '500 18px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.floor(score), W-12, 28);
+  ctx.textAlign = 'left';
+}
+
+function ensureSpacing(entities, minDist, getX) {
+  // nothing needed here, handled at reset
+}
+
+function gameLoop(ts) {
+  if (state !== 'main') return;
+  const dt = Math.min((ts - lastTime) / 1000, 0.05);
+  lastTime = ts;
+  score += dt * 20;
+  markerOffset += ROAD_SPEED;
+
+  ctx.clearRect(0, 0, W, H);
+  drawRoad();
+
+  // Update & draw oil spills
+  oils.forEach(o => {
+    o.update(dt);
+    o.draw();
+    if (o.x + o.w/2 < 0) o.reset(Math.random()*200+100);
+    if (!car.oiled && !car.invincible) {
+      const dx = Math.abs(car.x - o.x), dy = Math.abs(car.y - o.y);
+      if (dx < (car.w/2 + o.w/2)*0.7 && dy < (car.h/2 + o.h/2)*0.7) {
+        car.oiled = true; car.oiledTimer = car.oiledCooldown;
+      }
+    }
+  });
+
+  // Update & draw trucks
+  trucks.forEach(t => {
+    t.update(dt);
+    t.draw();
+    if (t.x + t.w/2 < 0) t.reset(Math.random()*200+100);
+    if (!car.invincible && car.collides(t)) {
+      car.health -= 1;
+      car.invincible = true;
+      car.invTimer = car.invCooldown;
+      car.blinkTimer = car.blinkCooldown;
+      car.visible = true;
+    }
+  });
+
+  car.update(dt);
+  car.draw();
+  drawHearts();
+  drawScore();
+
+  if (car.health <= 0) {
+    state = 'game_over';
+    overlay.innerHTML = `
+      <h2>Game Over</h2>
+      <p>Score: ${Math.floor(score)}</p>
+      <button id="resetBtn" style="padding:10px 28px;background:#1D9E75;border:none;border-radius:8px;color:#fff;font-size:16px;font-weight:500;cursor:pointer;">Play Again</button>
+    `;
+    overlay.style.display = 'flex';
+    document.getElementById('resetBtn').addEventListener('click', startGame);
+    return;
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+function startGame() {
+  score = 0;
+  car.reset();
+  trucks[0].reset(0); trucks[1].reset(400);
+  oils[0].reset(0); oils[1].reset(500);
+  markerOffset = 0;
+  overlay.style.display = 'none';
+  state = 'main';
+  lastTime = performance.now();
+  requestAnimationFrame(ts => { lastTime = ts; requestAnimationFrame(gameLoop); });
+}
+
+resetBtn.addEventListener('click', startGame);
+
+// Draw initial frame
+ctx.fillStyle = '#555';
+ctx.fillRect(0, ROAD_TOP, W, ROAD_H);
+</script>
